@@ -4,10 +4,13 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - "android/**"
   workflow_dispatch:
     inputs:
       build_number:
-        description: "Optional custom CFBundleVersion (defaults to GitHub run number)"
+        description: "Optional custom CFBundleVersion (defaults to 100 + GitHub run number)"
         required: false
         default: ""
 
@@ -21,14 +24,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check Xcode SDK version
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
-      - name: Install Flutter dependencies
-        run: flutter pub get
+      - name: Install dependencies & run tests
+        run: |
+          flutter pub get
+          flutter test
 
       - name: Determine build number & Team ID
         id: meta
@@ -38,7 +48,7 @@ jobs:
           if [ -n "${{ github.event.inputs.build_number }}" ]; then
             echo "BUILD_NUMBER=${{ github.event.inputs.build_number }}" >> $GITHUB_OUTPUT
           else
-            echo "BUILD_NUMBER=${{ github.run_number }}" >> $GITHUB_OUTPUT
+            echo "BUILD_NUMBER=$((100 + GITHUB_RUN_NUMBER))" >> $GITHUB_OUTPUT
           fi
 
           if [ -n "$SECRET_TEAM" ]; then
@@ -60,181 +70,205 @@ jobs:
             echo "CONFIGURED=true" >> $GITHUB_OUTPUT
             if [ -n "$CERT_B64" ] && [ -n "$PROFILE_B64" ]; then
               echo "SIGN_MODE=manual" >> $GITHUB_OUTPUT
-              echo "Manual signing mode enabled (.p12 + .mobileprovision) + TestFlight upload (.p8)."
             else
               echo "SIGN_MODE=automatic" >> $GITHUB_OUTPUT
-              echo "Automatic signing mode enabled + TestFlight upload (.p8)."
             fi
           else
             echo "CONFIGURED=false" >> $GITHUB_OUTPUT
             echo "SIGN_MODE=none" >> $GITHUB_OUTPUT
-            echo "::notice::Add APPSTORE_KEY_ID, APPSTORE_ISSUER_ID, APPSTORE_PRIVATE_KEY (and BUILD_CERTIFICATE_BASE64, P12_PASSWORD, PROVISIONING_PROFILE_BASE64) in GitHub Secrets to enable TestFlight upload."
           fi
 
-      - name: Build unsigned iOS release (when secrets not yet configured)
+      - name: Build unsigned iOS release (when secrets not configured)
         if: steps.secrets_check.outputs.CONFIGURED == 'false'
         run: |
-          flutter build ios --release --no-codesign --build-number=${{ steps.meta.outputs.BUILD_NUMBER }}
+          flutter build ios --release --no-codesign --build-number="${{ steps.meta.outputs.BUILD_NUMBER }}"
 
-      - name: Configure App Store Connect API Key (.p8)
-        if: steps.secrets_check.outputs.CONFIGURED == 'true'
-        env:
-          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
-          PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
-        run: |
-          mkdir -p "$HOME/.appstoreconnect/private_keys"
-          KEY_FILE="$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
-          if printf "%s" "$PRIVATE_KEY" | grep -q "BEGIN PRIVATE KEY"; then
-            printf "%s\n" "$PRIVATE_KEY" > "$KEY_FILE"
-          else
-            printf "%s" "$PRIVATE_KEY" | tr -d '[:space:]' | base64 --decode > "$KEY_FILE"
-          fi
-          chmod 600 "$KEY_FILE"
-
-      - name: Import Distribution Certificate (.p12)
-        if: steps.secrets_check.outputs.CONFIGURED == 'true' && secrets.BUILD_CERTIFICATE_BASE64 != ''
+      - name: Configure temporary macOS keychain & import signing assets
+        if: steps.secrets_check.outputs.SIGN_MODE == 'manual'
         env:
           CERT_B64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
           P12_PASS: ${{ secrets.P12_PASSWORD }}
+          PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
         run: |
-          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
-          KEYCHAIN_PASS="temp-ci-keychain-pass"
-          CERT_PATH="$RUNNER_TEMP/dist_cert.p12"
+          set -euo pipefail
 
-          printf "%s" "$CERT_B64" | tr -d '[:space:]' | base64 --decode > "$CERT_PATH"
+          python3 - <<'PY'
+          import base64, os, re
+
+          def decode_b64(env_name, out_path, min_bytes):
+              raw = os.environ.get(env_name, "")
+              cleaned = re.sub(r"[^A-Za-z0-9+/=]", "", raw)
+              pad = len(cleaned) % 4
+              if pad:
+                  cleaned += "=" * (4 - pad)
+              data = base64.b64decode(cleaned)
+              with open(out_path, "wb") as f:
+                  f.write(data)
+              print(f"{env_name}: decoded {len(data)} bytes")
+              if len(data) < min_bytes:
+                  raise SystemExit(f"ERROR: {env_name} too short ({len(data)} bytes)")
+
+          decode_b64("PROFILE_B64", "/tmp/profile.mobileprovision", 1000)
+          decode_b64("CERT_B64", "/tmp/dist.p12", 1000)
+          PY
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          PROFILE_PLIST=$(security cms -D -i /tmp/profile.mobileprovision)
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" /dev/stdin <<< "$PROFILE_PLIST")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" /dev/stdin <<< "$PROFILE_PLIST")
+          PROFILE_TEAM=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" /dev/stdin <<< "$PROFILE_PLIST")
+          cp /tmp/profile.mobileprovision "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+          echo "PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
+          echo "PROFILE_TEAM=$PROFILE_TEAM" >> "$GITHUB_ENV"
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASS=$(openssl rand -hex 16)
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
-          security default-keychain -s "$KEYCHAIN_PATH"
-          rm -f "$CERT_PATH"
 
-      - name: Install Provisioning Profile (.mobileprovision)
-        id: profile
-        if: steps.secrets_check.outputs.SIGN_MODE == 'manual'
-        env:
-          PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
-        run: |
-          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
-          TMP_PROFILE="$RUNNER_TEMP/profile.mobileprovision"
-          TMP_PLIST="$RUNNER_TEMP/profile.plist"
-          printf "%s" "$PROFILE_B64" | tr -d '[:space:]' | base64 --decode > "$TMP_PROFILE"
-          security cms -D -i "$TMP_PROFILE" > "$TMP_PLIST"
+          if ! security import /tmp/dist.p12 -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"; then
+            echo "Retrying after converting PKCS12 to 3DES/SHA1..."
+            OSSL3=""
+            for p in "/opt/homebrew/opt/openssl@3/bin/openssl" "/usr/local/opt/openssl@3/bin/openssl" "$(brew --prefix openssl@3 2>/dev/null || true)/bin/openssl"; do
+              if [ -x "$p" ]; then
+                OSSL3="$p"
+                break
+              fi
+            done
+            if [ -z "$OSSL3" ]; then
+              brew install openssl@3
+              OSSL3="$(brew --prefix openssl@3)/bin/openssl"
+            fi
+            "$OSSL3" pkcs12 -in /tmp/dist.p12 -nodes -passin "pass:$P12_PASS" -out /tmp/dist.pem
+            "$OSSL3" pkcs12 -export -in /tmp/dist.pem -out /tmp/dist-legacy.p12 -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -passout "pass:$P12_PASS"
+            rm -f /tmp/dist.pem
+            security import /tmp/dist-legacy.p12 -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          fi
 
-          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$TMP_PLIST")
-          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$TMP_PLIST")
-          PROFILE_TEAM=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$TMP_PLIST")
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
 
-          cp "$TMP_PROFILE" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
-          echo "UUID=$PROFILE_UUID" >> $GITHUB_OUTPUT
-          echo "NAME=$PROFILE_NAME" >> $GITHUB_OUTPUT
-          echo "TEAM=$PROFILE_TEAM" >> $GITHUB_OUTPUT
-          rm -f "$TMP_PROFILE" "$TMP_PLIST"
+          CERT_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(.*Distribution[^"]*\)".*/\1/p' | head -n 1)
+          if [ -z "$CERT_IDENTITY" ]; then
+            echo "ERROR: No Distribution signing identity found in imported .p12"
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+            exit 1
+          fi
+          echo "CERT_IDENTITY=$CERT_IDENTITY" >> "$GITHUB_ENV"
 
-      - name: Prepare iOS Flutter assets & CocoaPods
-        if: steps.secrets_check.outputs.CONFIGURED == 'true'
-        run: |
-          flutter build ios --release --no-codesign --build-number=${{ steps.meta.outputs.BUILD_NUMBER }}
-
-      - name: Archive & Export Signed IPA (Manual Signing with .p12 + .mobileprovision)
-        if: steps.secrets_check.outputs.SIGN_MODE == 'manual'
-        run: |
-          TEAM_ID="${{ steps.profile.outputs.TEAM }}"
-          PROFILE_NAME="${{ steps.profile.outputs.NAME }}"
-
-          python3 - <<PY
-          import os, plistlib, re
-
-          pbxproj_path = "ios/Runner.xcodeproj/project.pbxproj"
-          with open(pbxproj_path, "r", encoding="utf-8") as f:
-              pbx = f.read()
-
-          # Scope Manual signing strictly to Runner Release configuration so CocoaPods targets are unaffected.
-          pattern = r'(97C147071CF9000F007C117D /\* Release \*/ = \{[\s\S]*?buildSettings = \{)'
-          inject = (
-              '\\1\n'
-              '\t\t\t\tCODE_SIGN_IDENTITY = "Apple Distribution";\n'
-              '\t\t\t\tCODE_SIGN_STYLE = Manual;\n'
-              '\t\t\t\tPROVISIONING_PROFILE_SPECIFIER = "${PROFILE_NAME}";'
-          )
-          pbx_updated, count = re.subn(pattern, inject, pbx, count=1)
-          assert count == 1, "Could not locate Runner Release buildSettings"
-          with open(pbxproj_path, "w", encoding="utf-8") as f:
-              f.write(pbx_updated)
-
-          data = {
+          python3 - <<'PY'
+          import os, plistlib
+          cert_type = "iPhone Distribution" if os.environ.get("CERT_IDENTITY", "").startswith("iPhone Distribution") else "Apple Distribution"
+          opts = {
               "method": "app-store-connect",
+              "teamID": os.environ.get("PROFILE_TEAM", "VX698YBG86"),
               "signingStyle": "manual",
-              "teamID": "${TEAM_ID}",
+              "signingCertificate": cert_type,
               "provisioningProfiles": {
-                  "com.hostingbaba.app": "${PROFILE_NAME}",
+                  "com.hostingbaba.app": os.environ.get("PROFILE_NAME", "Hosting Baba")
               },
+              "stripSwiftSymbols": True,
               "uploadSymbols": True,
-              "destination": "export",
           }
-          with open(os.path.join(os.environ["RUNNER_TEMP"], "ExportOptions.plist"), "wb") as f:
-              plistlib.dump(data, f)
+          with open("/tmp/ExportOptions.plist", "wb") as f:
+              plistlib.dump(opts, f)
           PY
 
-          xcodebuild \
-            -workspace ios/Runner.xcworkspace \
+      - name: Build Flutter iOS release (prepare Flutter & CocoaPods)
+        if: steps.secrets_check.outputs.CONFIGURED == 'true'
+        run: |
+          flutter build ios --release --no-codesign --build-number="${{ steps.meta.outputs.BUILD_NUMBER }}"
+
+      - name: Archive & Export Signed IPA (Manual Signing)
+        if: steps.secrets_check.outputs.SIGN_MODE == 'manual'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          pbx_path = "ios/Runner.xcodeproj/project.pbxproj"
+          with open(pbx_path, "r", encoding="utf-8") as f:
+              txt = f.read()
+
+          signing_lines = (
+              f'\t\t\t\tCODE_SIGN_IDENTITY = "{os.environ["CERT_IDENTITY"]}";\n'
+              f'\t\t\t\tCODE_SIGN_STYLE = Manual;\n'
+              f'\t\t\t\tPROVISIONING_PROFILE_SPECIFIER = "{os.environ["PROFILE_NAME"]}";\n'
+          )
+          pattern = r'(97C147071CF9000F007C117D /\* Release \*/ = \{[\s\S]*?buildSettings = \{\n)'
+          updated, count = re.subn(pattern, r'\1' + signing_lines, txt, count=1)
+          if count != 1:
+              raise SystemExit("ERROR: Could not locate Runner Release buildSettings block")
+          with open(pbx_path, "w", encoding="utf-8") as f:
+              f.write(updated)
+          PY
+
+          if [ -f ios/Podfile ]; then
+            cd ios && pod install && cd ..
+          fi
+
+          xcodebuild -workspace ios/Runner.xcworkspace \
             -scheme Runner \
             -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -archivePath build/ios/Runner.xcarchive \
-            FLUTTER_BUILD_NUMBER="${{ steps.meta.outputs.BUILD_NUMBER }}" \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
             archive
 
-          xcodebuild \
-            -exportArchive \
-            -archivePath build/ios/Runner.xcarchive \
-            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
-            -exportPath build/ios/ipa
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+            -exportOptionsPlist /tmp/ExportOptions.plist \
+            -exportPath "$RUNNER_TEMP/ipa"
 
       - name: Archive & Export Signed IPA (Automatic Signing)
         if: steps.secrets_check.outputs.SIGN_MODE == 'automatic'
         env:
           KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
           ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+          PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
         run: |
+          set -euo pipefail
           TEAM_ID="${{ steps.meta.outputs.TEAM_ID }}"
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
           API_KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+          if printf "%s" "$PRIVATE_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+            printf "%s\n" "$PRIVATE_KEY" > "$API_KEY_PATH"
+          else
+            printf "%s" "$PRIVATE_KEY" | tr -d '[:space:]' | base64 --decode > "$API_KEY_PATH"
+          fi
+          chmod 600 "$API_KEY_PATH"
 
           python3 - <<PY
-          import os, plistlib
-          data = {
+          import plistlib
+          opts = {
               "method": "app-store-connect",
               "signingStyle": "automatic",
               "teamID": "${TEAM_ID}",
               "uploadSymbols": True,
               "destination": "export",
           }
-          with open(os.path.join(os.environ["RUNNER_TEMP"], "ExportOptions.plist"), "wb") as f:
-              plistlib.dump(data, f)
+          with open("/tmp/ExportOptions.plist", "wb") as f:
+              plistlib.dump(opts, f)
           PY
 
-          xcodebuild \
-            -workspace ios/Runner.xcworkspace \
+          xcodebuild -workspace ios/Runner.xcworkspace \
             -scheme Runner \
             -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -archivePath build/ios/Runner.xcarchive \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
             DEVELOPMENT_TEAM="$TEAM_ID" \
             CODE_SIGN_STYLE=Automatic \
-            FLUTTER_BUILD_NUMBER="${{ steps.meta.outputs.BUILD_NUMBER }}" \
             -allowProvisioningUpdates \
             -authenticationKeyPath "$API_KEY_PATH" \
             -authenticationKeyID "$KEY_ID" \
             -authenticationKeyIssuerID "$ISSUER_ID" \
             archive
 
-          xcodebuild \
-            -exportArchive \
-            -archivePath build/ios/Runner.xcarchive \
-            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
-            -exportPath build/ios/ipa \
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+            -exportOptionsPlist /tmp/ExportOptions.plist \
+            -exportPath "$RUNNER_TEMP/ipa" \
             -allowProvisioningUpdates \
             -authenticationKeyPath "$API_KEY_PATH" \
             -authenticationKeyID "$KEY_ID" \
@@ -245,28 +279,58 @@ jobs:
         env:
           KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
           ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+          PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
         run: |
-          IPA_FILE=$(find build/ios/ipa -name "*.ipa" | head -n 1)
+          set -euo pipefail
+          CLEAN_KEY_ID=$(printf '%s' "$KEY_ID" | tr -d '[:space:]')
+          CLEAN_ISSUER_ID=$(printf '%s' "$ISSUER_ID" | tr -d '[:space:]')
+
+          mkdir -p "$HOME/.appstoreconnect/private_keys" "$HOME/.private_keys" "./private_keys"
+          python3 - <<'PY'
+          import base64, os, re
+          raw = os.environ["PRIVATE_KEY"].strip()
+          key_id = os.environ["KEY_ID"].strip()
+
+          if "BEGIN PRIVATE KEY" in raw:
+              pem_body = re.sub(r"-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s+", "", raw.replace("\\n", "\n"))
+              lines = [pem_body[i:i+64] for i in range(0, len(pem_body), 64)]
+              pem_bytes = ("-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n").encode("utf-8")
+          else:
+              cleaned = re.sub(r"[^A-Za-z0-9+/=]", "", raw)
+              pad = len(cleaned) % 4
+              if pad:
+                  cleaned += "=" * (4 - pad)
+              pem_bytes = base64.b64decode(cleaned)
+
+          for folder in ("~/.appstoreconnect/private_keys", "~/.private_keys", "./private_keys"):
+              out = os.path.expanduser(f"{folder}/AuthKey_{key_id}.p8")
+              with open(out, "wb") as f:
+                  f.write(pem_bytes)
+          PY
+
+          IPA_FILE=$(find "$RUNNER_TEMP/ipa" -name "*.ipa" | head -n 1)
           echo "Uploading $IPA_FILE to TestFlight..."
           xcrun altool --upload-app \
             --type ios \
             --file "$IPA_FILE" \
-            --apiKey "$KEY_ID" \
-            --apiIssuer "$ISSUER_ID"
+            --apiKey "$CLEAN_KEY_ID" \
+            --apiIssuer "$CLEAN_ISSUER_ID"
 
       - name: Save IPA Artifact
-        if: steps.secrets_check.outputs.CONFIGURED == 'true'
+        if: always() && steps.secrets_check.outputs.CONFIGURED == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: HostingBaba-iOS-IPA
-          path: build/ios/ipa/*.ipa
+          path: ${{ runner.temp }}/ipa/*.ipa
+          if-no-files-found: ignore
           retention-days: 14
 
-      - name: Clean up temporary credentials & keychain
-        if: always() && steps.secrets_check.outputs.CONFIGURED == 'true'
+      - name: Clean up temporary signing files & keychain
+        if: always()
         run: |
-          rm -rf "$HOME/.appstoreconnect/private_keys"
+          rm -f /tmp/dist.p12 /tmp/dist-legacy.p12 /tmp/dist.pem /tmp/profile.mobileprovision /tmp/ExportOptions.plist
+          rm -rf "$HOME/.appstoreconnect/private_keys" "$HOME/.private_keys" "./private_keys"
           rm -rf "$HOME/Library/MobileDevice/Provisioning Profiles"
-          if [ -f "$RUNNER_TEMP/app-signing.keychain-db" ]; then
-            security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
           fi
