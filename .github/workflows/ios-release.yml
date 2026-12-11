@@ -1,0 +1,178 @@
+name: iOS App Store & TestFlight Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "Optional custom CFBundleVersion (defaults to GitHub run number)"
+        required: false
+        default: ""
+
+jobs:
+  build-and-upload-testflight:
+    name: Build Signed IPA & Upload to TestFlight
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Determine build number
+        id: build_num
+        run: |
+          if [ -n "${{ github.event.inputs.build_number }}" ]; then
+            echo "NUMBER=${{ github.event.inputs.build_number }}" >> $GITHUB_OUTPUT
+          else
+            echo "NUMBER=${{ github.run_number }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Check signing secrets configuration
+        id: secrets_check
+        env:
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+          PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$KEY_ID" ] && [ -n "$ISSUER_ID" ] && [ -n "$PRIVATE_KEY" ] && [ -n "$TEAM_ID" ]; then
+            echo "CONFIGURED=true" >> $GITHUB_OUTPUT
+            echo "App Store Connect secrets detected. Running full signed TestFlight release."
+          else
+            echo "CONFIGURED=false" >> $GITHUB_OUTPUT
+            echo "::notice::Add APPSTORE_KEY_ID, APPSTORE_ISSUER_ID, APPSTORE_PRIVATE_KEY, and APPLE_TEAM_ID in GitHub Repository Secrets to enable automatic TestFlight upload."
+          fi
+
+      - name: Build unsigned iOS release (verify compilation when secrets not yet added)
+        if: steps.secrets_check.outputs.CONFIGURED == 'false'
+        run: |
+          flutter build ios --release --no-codesign --build-number=${{ steps.build_num.outputs.NUMBER }}
+
+      - name: Configure App Store Connect API Key
+        if: steps.secrets_check.outputs.CONFIGURED == 'true'
+        env:
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
+        run: |
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          printf "%s\n" "$PRIVATE_KEY" > "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+          chmod 600 "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+
+      - name: Import optional Distribution Certificate (.p12) if provided
+        if: steps.secrets_check.outputs.CONFIGURED == 'true' && secrets.BUILD_CERTIFICATE_BASE64 != ''
+        env:
+          CERT_B64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASS: ${{ secrets.P12_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASS="temp-ci-keychain-pass"
+          CERT_PATH="$RUNNER_TEMP/dist_cert.p12"
+
+          echo "$CERT_B64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          security default-keychain -s "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+      - name: Prepare iOS Flutter assets & CocoaPods
+        if: steps.secrets_check.outputs.CONFIGURED == 'true'
+        run: |
+          flutter build ios --release --no-codesign --build-number=${{ steps.build_num.outputs.NUMBER }}
+
+      - name: Prepare ExportOptions.plist
+        if: steps.secrets_check.outputs.CONFIGURED == 'true'
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          python3 - <<'PY'
+          import os, plistlib
+          data = {
+              "method": "app-store-connect",
+              "signingStyle": "automatic",
+              "teamID": os.environ["TEAM_ID"],
+              "uploadSymbols": True,
+              "destination": "export",
+          }
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "ExportOptions.plist"), "wb") as f:
+              plistlib.dump(data, f)
+          PY
+
+      - name: Archive & Export Signed IPA
+        if: steps.secrets_check.outputs.CONFIGURED == 'true'
+        env:
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          API_KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+
+          xcodebuild \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/ios/Runner.xcarchive \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            FLUTTER_BUILD_NUMBER="${{ steps.build_num.outputs.NUMBER }}" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$API_KEY_PATH" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID" \
+            archive
+
+          xcodebuild \
+            -exportArchive \
+            -archivePath build/ios/Runner.xcarchive \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath build/ios/ipa \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$API_KEY_PATH" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID"
+
+      - name: Upload IPA to App Store Connect / TestFlight
+        if: steps.secrets_check.outputs.CONFIGURED == 'true'
+        env:
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+        run: |
+          IPA_FILE=$(find build/ios/ipa -name "*.ipa" | head -n 1)
+          echo "Uploading $IPA_FILE to TestFlight..."
+          xcrun altool --upload-app \
+            --type ios \
+            --file "$IPA_FILE" \
+            --apiKey "$KEY_ID" \
+            --apiIssuer "$ISSUER_ID"
+
+      - name: Save IPA Artifact
+        if: steps.secrets_check.outputs.CONFIGURED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: HostingBaba-iOS-IPA
+          path: build/ios/ipa/*.ipa
+          retention-days: 14
+
+      - name: Clean up temporary API key & keychain
+        if: always() && steps.secrets_check.outputs.CONFIGURED == 'true'
+        run: |
+          rm -rf "$HOME/.appstoreconnect/private_keys"
+          if [ -f "$RUNNER_TEMP/app-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+          fi
