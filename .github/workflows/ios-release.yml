@@ -30,13 +30,21 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Determine build number
-        id: build_num
+      - name: Determine build number & Team ID
+        id: meta
+        env:
+          SECRET_TEAM: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [ -n "${{ github.event.inputs.build_number }}" ]; then
-            echo "NUMBER=${{ github.event.inputs.build_number }}" >> $GITHUB_OUTPUT
+            echo "BUILD_NUMBER=${{ github.event.inputs.build_number }}" >> $GITHUB_OUTPUT
           else
-            echo "NUMBER=${{ github.run_number }}" >> $GITHUB_OUTPUT
+            echo "BUILD_NUMBER=${{ github.run_number }}" >> $GITHUB_OUTPUT
+          fi
+
+          if [ -n "$SECRET_TEAM" ]; then
+            echo "TEAM_ID=$SECRET_TEAM" >> $GITHUB_OUTPUT
+          else
+            echo "TEAM_ID=VX698YBG86" >> $GITHUB_OUTPUT
           fi
 
       - name: Check signing secrets configuration
@@ -45,32 +53,45 @@ jobs:
           KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
           ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
           PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
-          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          CERT_B64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
         run: |
-          if [ -n "$KEY_ID" ] && [ -n "$ISSUER_ID" ] && [ -n "$PRIVATE_KEY" ] && [ -n "$TEAM_ID" ]; then
+          if [ -n "$KEY_ID" ] && [ -n "$ISSUER_ID" ] && [ -n "$PRIVATE_KEY" ]; then
             echo "CONFIGURED=true" >> $GITHUB_OUTPUT
-            echo "App Store Connect secrets detected. Running full signed TestFlight release."
+            if [ -n "$CERT_B64" ] && [ -n "$PROFILE_B64" ]; then
+              echo "SIGN_MODE=manual" >> $GITHUB_OUTPUT
+              echo "Manual signing mode enabled (.p12 + .mobileprovision) + TestFlight upload (.p8)."
+            else
+              echo "SIGN_MODE=automatic" >> $GITHUB_OUTPUT
+              echo "Automatic signing mode enabled + TestFlight upload (.p8)."
+            fi
           else
             echo "CONFIGURED=false" >> $GITHUB_OUTPUT
-            echo "::notice::Add APPSTORE_KEY_ID, APPSTORE_ISSUER_ID, APPSTORE_PRIVATE_KEY, and APPLE_TEAM_ID in GitHub Repository Secrets to enable automatic TestFlight upload."
+            echo "SIGN_MODE=none" >> $GITHUB_OUTPUT
+            echo "::notice::Add APPSTORE_KEY_ID, APPSTORE_ISSUER_ID, APPSTORE_PRIVATE_KEY (and BUILD_CERTIFICATE_BASE64, P12_PASSWORD, PROVISIONING_PROFILE_BASE64) in GitHub Secrets to enable TestFlight upload."
           fi
 
-      - name: Build unsigned iOS release (verify compilation when secrets not yet added)
+      - name: Build unsigned iOS release (when secrets not yet configured)
         if: steps.secrets_check.outputs.CONFIGURED == 'false'
         run: |
-          flutter build ios --release --no-codesign --build-number=${{ steps.build_num.outputs.NUMBER }}
+          flutter build ios --release --no-codesign --build-number=${{ steps.meta.outputs.BUILD_NUMBER }}
 
-      - name: Configure App Store Connect API Key
+      - name: Configure App Store Connect API Key (.p8)
         if: steps.secrets_check.outputs.CONFIGURED == 'true'
         env:
           KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
           PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
         run: |
           mkdir -p "$HOME/.appstoreconnect/private_keys"
-          printf "%s\n" "$PRIVATE_KEY" > "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
-          chmod 600 "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+          KEY_FILE="$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+          if printf "%s" "$PRIVATE_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+            printf "%s\n" "$PRIVATE_KEY" > "$KEY_FILE"
+          else
+            printf "%s" "$PRIVATE_KEY" | tr -d '[:space:]' | base64 --decode > "$KEY_FILE"
+          fi
+          chmod 600 "$KEY_FILE"
 
-      - name: Import optional Distribution Certificate (.p12) if provided
+      - name: Import Distribution Certificate (.p12)
         if: steps.secrets_check.outputs.CONFIGURED == 'true' && secrets.BUILD_CERTIFICATE_BASE64 != ''
         env:
           CERT_B64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
@@ -80,7 +101,7 @@ jobs:
           KEYCHAIN_PASS="temp-ci-keychain-pass"
           CERT_PATH="$RUNNER_TEMP/dist_cert.p12"
 
-          echo "$CERT_B64" | base64 --decode > "$CERT_PATH"
+          printf "%s" "$CERT_B64" | tr -d '[:space:]' | base64 --decode > "$CERT_PATH"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
@@ -90,22 +111,66 @@ jobs:
           security default-keychain -s "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
 
+      - name: Install Provisioning Profile (.mobileprovision)
+        id: profile
+        if: steps.secrets_check.outputs.SIGN_MODE == 'manual'
+        env:
+          PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          TMP_PROFILE="$RUNNER_TEMP/profile.mobileprovision"
+          TMP_PLIST="$RUNNER_TEMP/profile.plist"
+          printf "%s" "$PROFILE_B64" | tr -d '[:space:]' | base64 --decode > "$TMP_PROFILE"
+          security cms -D -i "$TMP_PROFILE" > "$TMP_PLIST"
+
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$TMP_PLIST")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$TMP_PLIST")
+          PROFILE_TEAM=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$TMP_PLIST")
+
+          cp "$TMP_PROFILE" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+          echo "UUID=$PROFILE_UUID" >> $GITHUB_OUTPUT
+          echo "NAME=$PROFILE_NAME" >> $GITHUB_OUTPUT
+          echo "TEAM=$PROFILE_TEAM" >> $GITHUB_OUTPUT
+          rm -f "$TMP_PROFILE" "$TMP_PLIST"
+
       - name: Prepare iOS Flutter assets & CocoaPods
         if: steps.secrets_check.outputs.CONFIGURED == 'true'
         run: |
-          flutter build ios --release --no-codesign --build-number=${{ steps.build_num.outputs.NUMBER }}
+          flutter build ios --release --no-codesign --build-number=${{ steps.meta.outputs.BUILD_NUMBER }}
 
-      - name: Prepare ExportOptions.plist
-        if: steps.secrets_check.outputs.CONFIGURED == 'true'
-        env:
-          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      - name: Archive & Export Signed IPA (Manual Signing with .p12 + .mobileprovision)
+        if: steps.secrets_check.outputs.SIGN_MODE == 'manual'
         run: |
-          python3 - <<'PY'
-          import os, plistlib
+          TEAM_ID="${{ steps.profile.outputs.TEAM }}"
+          PROFILE_NAME="${{ steps.profile.outputs.NAME }}"
+
+          python3 - <<PY
+          import os, plistlib, re
+
+          pbxproj_path = "ios/Runner.xcodeproj/project.pbxproj"
+          with open(pbxproj_path, "r", encoding="utf-8") as f:
+              pbx = f.read()
+
+          # Scope Manual signing strictly to Runner Release configuration so CocoaPods targets are unaffected.
+          pattern = r'(97C147071CF9000F007C117D /\* Release \*/ = \{[\s\S]*?buildSettings = \{)'
+          inject = (
+              '\\1\n'
+              '\t\t\t\tCODE_SIGN_IDENTITY = "Apple Distribution";\n'
+              '\t\t\t\tCODE_SIGN_STYLE = Manual;\n'
+              '\t\t\t\tPROVISIONING_PROFILE_SPECIFIER = "${PROFILE_NAME}";'
+          )
+          pbx_updated, count = re.subn(pattern, inject, pbx, count=1)
+          assert count == 1, "Could not locate Runner Release buildSettings"
+          with open(pbxproj_path, "w", encoding="utf-8") as f:
+              f.write(pbx_updated)
+
           data = {
               "method": "app-store-connect",
-              "signingStyle": "automatic",
-              "teamID": os.environ["TEAM_ID"],
+              "signingStyle": "manual",
+              "teamID": "${TEAM_ID}",
+              "provisioningProfiles": {
+                  "com.hostingbaba.app": "${PROFILE_NAME}",
+              },
               "uploadSymbols": True,
               "destination": "export",
           }
@@ -113,14 +178,42 @@ jobs:
               plistlib.dump(data, f)
           PY
 
-      - name: Archive & Export Signed IPA
-        if: steps.secrets_check.outputs.CONFIGURED == 'true'
+          xcodebuild \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/ios/Runner.xcarchive \
+            FLUTTER_BUILD_NUMBER="${{ steps.meta.outputs.BUILD_NUMBER }}" \
+            archive
+
+          xcodebuild \
+            -exportArchive \
+            -archivePath build/ios/Runner.xcarchive \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath build/ios/ipa
+
+      - name: Archive & Export Signed IPA (Automatic Signing)
+        if: steps.secrets_check.outputs.SIGN_MODE == 'automatic'
         env:
           KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
           ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
-          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          TEAM_ID="${{ steps.meta.outputs.TEAM_ID }}"
           API_KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+
+          python3 - <<PY
+          import os, plistlib
+          data = {
+              "method": "app-store-connect",
+              "signingStyle": "automatic",
+              "teamID": "${TEAM_ID}",
+              "uploadSymbols": True,
+              "destination": "export",
+          }
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "ExportOptions.plist"), "wb") as f:
+              plistlib.dump(data, f)
+          PY
 
           xcodebuild \
             -workspace ios/Runner.xcworkspace \
@@ -130,7 +223,7 @@ jobs:
             -archivePath build/ios/Runner.xcarchive \
             DEVELOPMENT_TEAM="$TEAM_ID" \
             CODE_SIGN_STYLE=Automatic \
-            FLUTTER_BUILD_NUMBER="${{ steps.build_num.outputs.NUMBER }}" \
+            FLUTTER_BUILD_NUMBER="${{ steps.meta.outputs.BUILD_NUMBER }}" \
             -allowProvisioningUpdates \
             -authenticationKeyPath "$API_KEY_PATH" \
             -authenticationKeyID "$KEY_ID" \
@@ -169,10 +262,11 @@ jobs:
           path: build/ios/ipa/*.ipa
           retention-days: 14
 
-      - name: Clean up temporary API key & keychain
+      - name: Clean up temporary credentials & keychain
         if: always() && steps.secrets_check.outputs.CONFIGURED == 'true'
         run: |
           rm -rf "$HOME/.appstoreconnect/private_keys"
+          rm -rf "$HOME/Library/MobileDevice/Provisioning Profiles"
           if [ -f "$RUNNER_TEMP/app-signing.keychain-db" ]; then
             security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
           fi

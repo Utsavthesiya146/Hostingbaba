@@ -1,52 +1,49 @@
 # Hosting Baba — GitHub to App Store Connect / TestFlight & Play Store Guide
 
-## 1. Direct TestFlight Upload via GitHub Actions (No Mac Needed!)
+## 1. Direct TestFlight Upload via GitHub Actions (Using Your Existing `.p8`, `.p12`, and `Hosting_Baba.mobileprovision`)
 
 Repository: `https://github.com/Utsavthesiya146/Hostingbaba`
 Workflow file: `.github/workflows/ios-release.yml`
+Configured Bundle ID: `com.hostingbaba.app`
+Configured Team ID: `VX698YBG86` (`Harri Kumar`, verified from `Hosting_Baba.mobileprovision`)
 
-### Step A: Register Bundle ID & Create App in App Store Connect
-1. Open **Certificates, Identifiers & Profiles** -> **Identifiers** -> `+` -> **App IDs** -> **App**:
-   - **Description:** `Hosting Baba`
-   - **Bundle ID (Explicit):** `com.hostingbaba.app`
-   - Click **Continue** -> **Register**.
-2. Open **App Store Connect** -> **Apps** -> **New App** (your open modal!):
-   - **Platforms:** `iOS`
-   - **Name:** `Hosting Baba`
-   - **Primary Language:** `English (U.S.)` (or `English (U.K.)`)
-   - **Bundle ID:** `com.hostingbaba.app`
-   - **SKU:** `hostingbaba-app-01`
-   - **User Access:** `Full Access`
-   - Click **Create**.
+### Step A: Create App in App Store Connect (New App modal)
+1. **Platforms:** `iOS`
+2. **Name:** `Hosting Baba`
+3. **Primary Language:** `English (U.S.)` (or `English (U.K.)`)
+4. **Bundle ID:** `com.hostingbaba.app`
+5. **SKU:** `hostingbaba-app-01`
+6. **User Access:** `Full Access`
+7. Click **Create**.
 
-### Step B: Get App Store Connect API Key & Team ID
-1. In **App Store Connect** -> **Users and Access** -> **Integrations** -> **App Store Connect API** (Team Keys):
-   - Click `+` (Generate API Key)
-   - **Name:** `GitHub Actions TestFlight`
-   - **Access:** `App Manager` (or `Admin`)
-   - Click **Generate**, then note:
-     - **Issuer ID** (at top of page)
-     - **Key ID** (shown on the key row)
-     - **Download API Key** (`AuthKey_XXXX.p8` — open it in Notepad and copy all text!)
-2. Find your **Team ID** (10 characters, e.g., `A1B2C3D4E5`) in Apple Developer Portal -> **Membership details**.
-
-### Step C: Add 4 Secrets to GitHub Repository
-Go to `https://github.com/Utsavthesiya146/Hostingbaba/settings/secrets/actions` -> **New repository secret** and add:
+### Step B: Add These 6 Secrets to GitHub
+Open `https://github.com/Utsavthesiya146/Hostingbaba/settings/secrets/actions` -> **New repository secret**:
 
 | Secret Name | Value |
 |---|---|
-| `APPSTORE_ISSUER_ID` | Your Issuer ID from App Store Connect |
-| `APPSTORE_KEY_ID` | Your API Key ID (e.g. `2X9R4HXF34`) |
-| `APPSTORE_PRIVATE_KEY` | Full content of `AuthKey_XXXX.p8` file |
-| `APPLE_TEAM_ID` | Your 10-character Apple Developer Team ID |
+| `APPSTORE_ISSUER_ID` | `f1ae88c3-a7a4-4bb4-b3c1-6e7f7cef4ae1` |
+| `APPSTORE_KEY_ID` | `V9U66N3N34` (your `GitHubActions` key, or `Q5TLJFB62Y` for `HerJobs`) |
+| `APPSTORE_PRIVATE_KEY` | Full contents of your `.p8` file (or its Base64 string) |
+| `BUILD_CERTIFICATE_BASE64` | Base64 of your existing `.p12` file |
+| `P12_PASSWORD` | Password of your `.p12` file (leave blank / omit if `.p12` has no password) |
+| `PROVISIONING_PROFILE_BASE64` | Base64 of `Hosting_Baba.mobileprovision` |
 
-*(Optional — only needed if your Apple Developer account already hit the maximum Distribution Certificates limit and Xcode asks for an existing `.p12`:)*
-- `BUILD_CERTIFICATE_BASE64`: Base64-encoded `.p12` Distribution certificate
-- `P12_PASSWORD`: Password of your `.p12` file
+*(Optional: `APPLE_TEAM_ID` = `VX698YBG86` — already defaulted in the project and workflow.)*
 
-### Step D: Trigger Automatic TestFlight Upload
-1. Go to **Actions** tab in `https://github.com/Utsavthesiya146/Hostingbaba` -> **iOS App Store & TestFlight Release** -> **Run workflow** (or simply push to `main`).
-2. Within ~8–12 minutes, GitHub builds the signed `.ipa` on macOS, uploads it straight to **App Store Connect -> TestFlight**, and also saves a downloadable `.ipa` artifact.
+### Quick PowerShell Command on Windows to Copy Base64 to Clipboard
+Run these in `d:\HB\Hosting Baba app` (or pass your `.p12` path):
+```powershell
+# 1. Copy Hosting_Baba.mobileprovision Base64 to clipboard:
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("Hosting_Baba.mobileprovision")) | Set-Clipboard
+
+# 2. Copy your .p12 Base64 to clipboard (replace path with your .p12 file):
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\to\your_cert.p12")) | Set-Clipboard
+```
+
+### Step C: Run Workflow -> Direct to TestFlight
+1. Open `https://github.com/Utsavthesiya146/Hostingbaba/actions`
+2. Click **iOS App Store & TestFlight Release** -> **Run workflow**
+3. GitHub builds & signs the `.ipa` on `macos-latest` and uploads it directly to **App Store Connect -> TestFlight**!
 
 ---
 

@@ -51,5 +51,11 @@ app.*.map.json
 android/key.properties
 *.jks
 *.keystore
+*.p8
+*.p12
+*.mobileprovision
+*.cer
+*.csr
+*.base64.txt
 _tmp_assets/
 release_output/
